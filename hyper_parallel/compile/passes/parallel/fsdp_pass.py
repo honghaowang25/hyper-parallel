@@ -725,6 +725,7 @@ class FSDPPass(GraphPass):
             else {}
         )
 
+        init_shards = getattr(model, "_hp_graph_init_shards", {})
         for idx in range(num_state_inputs):
             fqn, param, skip = self._resolve_dp_param(
                 idx, state_fqns, state_is_param, param_lookup, model
@@ -736,6 +737,11 @@ class FSDPPass(GraphPass):
             if spec.mode == "skip":
                 continue
             _, degree = self._param_group(fqn)
+            shard = init_shards.get(fqn)
+            if shard is not None:
+                if spec.mode != "shard" or degree != shard.degree:
+                    raise ValueError(f"Graph FSDP shard plan changed after initializing {fqn}")
+                param = placeholders[idx].meta["val"]
             if spec.mode == "replicate":
                 replicated_indices.add(idx)
                 continue
@@ -918,7 +924,9 @@ class FSDPPass(GraphPass):
         # lazily per distinct group so a replicated-only mode (DDP) never
         # touches the dense "fsdp" group, which is not registered in that mode.
         group_ranks = {}
+        group_members = {}
         sharded_count = 0
+        init_shards = getattr(model, "_hp_graph_init_shards", {})
 
         for name, param in model.named_parameters():
             if not param.requires_grad:
@@ -945,10 +953,19 @@ class FSDPPass(GraphPass):
                 continue
 
             if group_name not in group_ranks:
-                group_ranks[group_name] = dist.get_rank(
-                    group=_resolve_process_group(group_name)
-                )
+                group = _resolve_process_group(group_name)
+                group_ranks[group_name] = dist.get_rank(group=group)
+                if init_shards:
+                    group_members[group_name] = tuple(dist.get_process_group_ranks(group))
             rank = group_ranks[group_name]
+            initialized = init_shards.get(name)
+            if initialized is not None:
+                expected = (initialized.rows_per_rank, *initialized.shape[1:])
+                if (rank != initialized.rank or degree != initialized.degree or tuple(param.shape) != expected
+                        or group_members[group_name] != initialized.group_ranks):
+                    raise ValueError(f"Graph FSDP shard layout changed after initializing {name}")
+                sharded_count += 1
+                continue
 
             # Pad-shard a non-divisible param (recorded by
             # ``_classify_dp_params``): zero-pad dim 0 to a multiple of the

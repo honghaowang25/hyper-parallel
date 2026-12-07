@@ -67,7 +67,7 @@ import torch
 from torch import nn
 from torch._decomp import get_decompositions
 from torch._guards import tracing, TracingContext
-from torch._subclasses import FakeTensorMode
+from torch._subclasses import FakeTensor, FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.fx.passes.runtime_assert import insert_deferred_runtime_asserts
@@ -584,6 +584,18 @@ def trace_model_graph(  # pylint: disable=too-many-locals
     else:
         fake_mode = FakeTensorMode(allow_non_fake_inputs=True, shape_env=ShapeEnv(), static_shapes=True)
         fake_args = tuple(_fakeify_input(fake_mode, value) for value in full_args)
+    shards = getattr(model, "_hp_graph_init_shards", {})
+    if shards:
+        fake_args = list(fake_args)
+        for index, name in enumerate(state_fqns):
+            shard = shards.get(name)
+            if shard is None:
+                continue
+            parameter = model_state[name]
+            value = torch.empty_strided(shard.shape, shard.stride, device="meta",
+                                        dtype=parameter.dtype, requires_grad=parameter.requires_grad)
+            fake_args[index] = FakeTensor(fake_mode, value, parameter.device)
+        fake_args = tuple(fake_args)
     num_state_inputs = len(state_flat)
 
     _fwd_bwd_fn, loss_dict_keys_box = _make_fwd_bwd_fn(  # pylint: disable=C0103
@@ -653,7 +665,8 @@ def trace_model_graph(  # pylint: disable=too-many-locals
 
     param_names = [name for name, _ in model.named_parameters() if _.requires_grad]
     param_shapes = {
-        name: tuple(param.shape) for name, param in model.named_parameters()
+        name: shards[name].shape if name in shards else tuple(param.shape)
+        for name, param in model.named_parameters()
     }
 
     num_layers = 0

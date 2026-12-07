@@ -542,7 +542,14 @@ def _materialize_and_load_model(
     else:
         fingerprint = getattr(external, "weight_digests", None)
         before_init = fingerprint() if fingerprint is not None else None
-        _initialize_model_weights(model)
+        if getattr(model, "_hp_graph_init_shards", None):
+            # Keep the optional graph package out of non-graph model builds.
+            from hyper_parallel.compile.graph_shard_init import shard_initialization_context  # pylint: disable=C0415
+
+            with shard_initialization_context(model):
+                _initialize_model_weights(model)
+        else:
+            _initialize_model_weights(model)
         if fingerprint is not None and fingerprint() != before_init:
             raise RuntimeError("External model parameters changed during ordinary weight initialization")
         reason = "random_init"
@@ -774,8 +781,9 @@ def apply_model_infrastructure(
         model, mesh, sharding_planner, is_hf_model, validate_placement,
     )
 
+    graph_mode_requested = compile_config is not None and compile_config.selects_graph_compiler()
     # The joint graph applies activation recomputation after tracing.
-    if compile_config is None or not compile_config.selects_graph_compiler():
+    if not graph_mode_requested:
         model = _apply_activation_features(
             model,
             activation_checkpoint,
@@ -785,6 +793,17 @@ def apply_model_infrastructure(
         model, mesh, source_shard_info, device, is_meta_device, model_init_dtype,
         validate_placement, compile_for_execution, distributed_setup, fsdp2_manager,
     )
+    # Checkpoint and externally owned weights use their existing loader. A
+    # placement-validation build must retain the planner's DTensor parameters.
+    if (graph_mode_requested and is_meta_device and not load_base_model and not validate_placement
+            and external is None and fsdp2_manager is None and mesh is not None):
+        strategy = getattr(distributed_setup, "strategy_config", None)
+        if (strategy is not None and strategy.requires_grad_sync and not strategy.replicate_params
+                and max(strategy.dp_shard_size, strategy.edp_shard_size) > 1):
+            # Import graph dependencies only when GraphCompiler owns initialization.
+            from hyper_parallel.compile.graph_shard_init import shard_meta_parameters  # pylint: disable=C0415
+
+            shard_meta_parameters(model, FSDP2Manager(strategy, mesh), source_shard_info)
     model = _apply_fsdp2_with_external(model, fsdp2_manager, source_shard_info, external)
 
     model = _materialize_and_load_model(

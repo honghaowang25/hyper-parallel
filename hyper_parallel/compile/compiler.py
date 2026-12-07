@@ -393,7 +393,11 @@ class GraphCompiler:
             ac_scope = prepare_activation_checkpoint(self.model, self.pass_config)
 
         self._bind_parameter_meshes()
-        self._parameter_shapes = {name: tuple(param.shape) for name, param in self.model.named_parameters()}
+        init_shards = getattr(self.model, "_hp_graph_init_shards", {})
+        self._parameter_shapes = {
+            name: init_shards[name].shape if name in init_shards else tuple(param.shape)
+            for name, param in self.model.named_parameters()
+        }
         self._layout_signature = None
 
         self._mixed_precision = self._build_mixed_precision()
