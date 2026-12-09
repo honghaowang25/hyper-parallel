@@ -1175,7 +1175,8 @@ class GraphCompiler:
         Accumulation (not overwrite) keeps ``forward_backward`` composable:
         several micro-batch steps may run before the caller's optimizer step
         (which ends with ``zero_grad``), so per-step grads must sum into
-        ``param.grad``.
+        ``param.grad``. Consume the owned graph outputs as each gradient is
+        copied or accumulated, shortening the lifetime of the returned shards.
         """
         # ``state_is_param`` is attached to the traced GraphModule by
         # ``trace_model_graph``, not to the JointGraph dataclass itself.
@@ -1195,7 +1196,10 @@ class GraphCompiler:
         precision = self._mixed_precision
         use_main = precision is not None and precision.policy.apply_grad_on_fp32_main_grad
         attribute = "main_grad" if use_main else "grad"
-        for param, grad in zip(trainable, grads):
+        # Keep the FQN order while releasing each output in constant time.
+        grads.reverse()
+        for param in trainable:
+            grad = grads.pop()
             if precision is not None and not use_main:
                 # Eager rounds each reduced microbatch before adding to storage-dtype .grad.
                 grad = grad.to(param.dtype)

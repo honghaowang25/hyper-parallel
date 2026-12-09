@@ -1302,7 +1302,8 @@ class FSDPPass(GraphPass):
         graph: fx.Graph, gradient: fx.Node, group_name: str
     ) -> fx.Node:
         """Sum replicated source-layout contributions after completed DP reduction."""
-        contiguous = graph.call_method("contiguous", args=(gradient,))
+        contiguous = graph.call_function(torch.ops.aten.contiguous.default, args=(gradient,))
+        contiguous.meta["autograd_backward"] = True
         reduced = graph.call_function(
             _c10d_functional.all_reduce, args=(contiguous, "sum", group_name)
         )
@@ -1345,8 +1346,10 @@ class FSDPPass(GraphPass):
         has_replicate = bool(replicate_group) and replicate_degree > 1
         emitted = False
         reduced = grad_node
+        preparation = []
         if info.reduction.scale is not None:
             reduced = graph.call_function(torch.mul, args=(reduced, info.reduction.scale))
+            preparation.append(reduced)
         if pad_info is not None:
             # constant_pad_nd's pad tuple runs last-dim-first: pad dim 0 on the
             # right by ``dim0_pad`` and leave every other dim untouched.
@@ -1354,6 +1357,7 @@ class FSDPPass(GraphPass):
             reduced = graph.call_function(
                 torch.constant_pad_nd, args=(reduced, pad_tuple)
             )
+            preparation.append(reduced)
             reduced.meta["comm_type"] = "fsdp_grad_pad"
             value = grad_node.meta.get("val")
             if value is not None and hasattr(value, "shape"):
@@ -1387,6 +1391,7 @@ class FSDPPass(GraphPass):
         elif not replicated and degree > 1:
             # Matmul backward can return a transposed view on NPU, including dense router weights.
             reduced = graph.call_method("contiguous", args=(reduced,))
+            preparation.append(reduced)
             rs_node = graph.call_function(
                 _c10d_functional.reduce_scatter_tensor,
                 args=(
@@ -1400,6 +1405,8 @@ class FSDPPass(GraphPass):
             rs_node.meta["comm_group"] = group_name
             rs_node.meta["fsdp_degree"] = degree
             rs_node.meta["autograd_backward"] = True
+            for node in preparation:
+                node.meta.update(autograd_backward=True, fsdp_reduce_scatter_prepare=rs_node.name)
             reduced = rs_node
             emitted = True
             # A following replicate-axis all_reduce runs on another stream, so
