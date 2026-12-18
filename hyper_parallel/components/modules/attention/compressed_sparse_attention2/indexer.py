@@ -38,18 +38,18 @@ if TYPE_CHECKING:
     from .quantized_compressed_sparse_attention2 import IndexerQATPolicy
 
 
-_TORCH_210 = Version(torch.__version__).release[:2] == (2, 10)
+_SPECIALIZES_SYMBOLIC_MATMUL = Version(torch.__version__).release[:2] in ((2, 10), (2, 11), (2, 12))
 
 
-def needs_torch_210_workaround(length: int | torch.SymInt) -> bool:
+def needs_symbolic_matmul_workaround(length: int | torch.SymInt) -> bool:
     """Only work around size specialization during symbolic make_fx capture."""
-    return _TORCH_210 and isinstance(length, torch.SymInt) and get_proxy_mode() is not None
+    return _SPECIALIZES_SYMBOLIC_MATMUL and isinstance(length, torch.SymInt) and get_proxy_mode() is not None
 
 
 def batched_matmul(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
     """Multiply [B, H, M, K] by [B, 1, K, N] without specializing symbolic sizes.
 
-    PyTorch 2.10's broadcast matmul can read concrete sizes during tracing.
+    PyTorch 2.10-2.12 broadcast matmul can read concrete sizes during tracing.
     Expand the shared bank explicitly before combining the batch dimensions.
     """
     right = right.expand(-1, left.shape[1], -1, -1)
@@ -242,7 +242,7 @@ def compressed_causal_topk(
     )
     key_fp32 = key.float().transpose(1, 2).unsqueeze(1)
     key_positions = torch.arange(compressed_length, device=query.device).view(1, 1, -1)
-    matmul = batched_matmul if needs_torch_210_workaround(compressed_length) else torch.matmul
+    matmul = batched_matmul if needs_symbolic_matmul_workaround(compressed_length) else torch.matmul
     selected_chunks = []
     for start in range(0, sequence_length, query_chunk_size):
         end = min(start + query_chunk_size, sequence_length)
@@ -666,8 +666,8 @@ class CSA2Indexer(nn.Module):
             if latent is None:
                 raise RuntimeError("a Full Indexer requires the compressor latent")
             detached = latent.detach()
-            if needs_torch_210_workaround(detached.shape[1]):
-                # A 3D linear can specialize the block count on PyTorch 2.10.
+            if needs_symbolic_matmul_workaround(detached.shape[1]):
+                # A 3D linear can specialize the block count on PyTorch 2.10-2.12.
                 key = self.wk(detached.flatten(0, 1)).unflatten(0, detached.shape[:2])
             else:
                 key = self.wk(detached)

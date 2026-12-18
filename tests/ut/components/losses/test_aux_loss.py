@@ -23,6 +23,7 @@ import torch
 from torch.utils.checkpoint import DefaultDeviceType, checkpoint
 
 from hyper_parallel.components import functional, losses
+from hyper_parallel.components.losses import aux_loss
 from hyper_parallel.core.activation_memory.api import checkpoint as hp_checkpoint
 from hyper_parallel.core.dtensor.dtensor import DTensor
 from hyper_parallel.components.losses.aux_loss import (
@@ -39,6 +40,34 @@ from tests.common.mark_utils import arg_mark
 
 class TestSequenceLoadBalancingLoss(unittest.TestCase):
     """Keep sequence statistics compatible with Tensor factory signatures."""
+
+    def test_sequence_count_reduction_during_capture(self) -> None:
+        """Check count reduction and probability gradients with two identical shards."""
+        scores = torch.tensor([[3., 1.], [2., 1.]], requires_grad=True)
+        experts = torch.tensor([[0], [0]])
+        ids = torch.zeros(2, dtype=torch.long)
+        expected = sequence_load_balancing_loss(scores, experts, ids, 1)
+        reference_grad, = torch.autograd.grad(expected, scores)
+        group = object()
+        for mode in (None, object()):
+            legacy_capture = mode is not None and torch.__version__.startswith("2.10.")
+            # The 2.10 functional collective supplies no autograd kernel.
+            reduce_sum = (lambda x, *_: x.detach() * 2) if legacy_capture else (lambda x, *_: x * 2)
+            with (
+                patch.object(aux_loss, "get_proxy_mode", return_value=mode),
+                patch.object(aux_loss.dist, "all_reduce", side_effect=lambda value, group: value.mul_(2)) as native,
+                patch.object(aux_loss, "differentiable_all_reduce", side_effect=reduce_sum),
+            ):
+                for partial in (False, True):
+                    actual = sequence_load_balancing_loss(
+                        scores, experts, ids, 1, sequence_partition_groups=(group,), return_local_partial=partial,
+                    )
+                    # Two equal local contributions sum to the full objective.
+                    total = actual * 2 if partial else actual
+                    torch.testing.assert_close(total, expected)
+                    actual_grad, = torch.autograd.grad(total, scores)
+                    torch.testing.assert_close(actual_grad, reference_grad)
+                self.assertEqual(native.called, not legacy_capture)
 
     @arg_mark(plat_marks=["cpu_linux"], level_mark="level0", card_mark="dryrun", essential_mark="essential")
     def test_sequence_factory_call_matches_dtensor_signature(self) -> None:

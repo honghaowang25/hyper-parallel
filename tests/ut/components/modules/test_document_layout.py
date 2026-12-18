@@ -34,7 +34,7 @@ from hyper_parallel.components.modules.attention.compressed_sparse_attention2.do
 )
 from hyper_parallel.components.modules.attention.compressed_sparse_attention2.indexer import (
     compressed_causal_topk,
-    needs_torch_210_workaround,
+    needs_symbolic_matmul_workaround,
 )
 from hyper_parallel.data.batching.runtime_input import IndexedBoundaryResolver, OnlineBoundaryResolver
 from hyper_parallel.models.deepseek_v41.adapter.data.runtime import DeepseekV41Runtime
@@ -315,20 +315,21 @@ class TestGraphAttentionReplay(unittest.TestCase):
                     compiled.zero_grad()
             self.assertEqual(capture.call_count, 1)
 
-    def test_torch_210_workaround_requires_symbolic_capture(self):
+    def test_matmul_workaround_requires_symbolic_capture(self):
         """A symbolic length outside make_fx must also use native operators."""
         lengths = []
 
         def probe(tensor):
             length = tensor.shape[0]
             lengths.append(length)
-            self.assertFalse(needs_torch_210_workaround(8))
-            self.assertEqual(needs_torch_210_workaround(length), torch.__version__.startswith("2.10."))
+            self.assertFalse(needs_symbolic_matmul_workaround(8))
+            affected = torch.__version__.startswith(("2.10.", "2.11.", "2.12."))
+            self.assertEqual(needs_symbolic_matmul_workaround(length), affected)
             return tensor
 
         make_fx(probe, tracing_mode="symbolic")(torch.randn(8))
         self.assertIsInstance(lengths[0], torch.SymInt)
-        self.assertFalse(needs_torch_210_workaround(lengths[0]))
+        self.assertFalse(needs_symbolic_matmul_workaround(lengths[0]))
 
     def test_replay_above_topk_threshold(self):
         """Vary the compressed bank length while the selection width stays fixed."""

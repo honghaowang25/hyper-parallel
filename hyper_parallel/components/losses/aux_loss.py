@@ -25,11 +25,31 @@ from typing import Any
 
 import torch
 import torch.distributed as dist
+from packaging.version import Version
+from torch.fx.experimental.proxy_tensor import get_proxy_mode
 from torch.nn import functional as F
 
 from hyper_parallel.core.activation_memory.recompute_state import get_recompute_state
 from hyper_parallel.core.dtensor.dtensor import DTensor, SkipDTensorDispatch
 from hyper_parallel.core.utils.communication import differentiable_all_reduce
+
+
+_TORCH_210 = Version(torch.__version__).release[:2] == (2, 10)
+
+
+class _SequenceSum(torch.autograd.Function):
+    """Trace SUM in both directions on PyTorch 2.10, which lacks functional SUM autograd."""
+
+    @staticmethod
+    def forward(ctx: Any, value: torch.Tensor, group: Any) -> torch.Tensor:
+        """Sum the shards for one partition axis."""
+        ctx.group = group
+        return differentiable_all_reduce(value, "sum", group)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[torch.Tensor, None]:
+        """Sum gradients of the replicated result, as in eager all_reduce."""
+        return differentiable_all_reduce(grad_output, "sum", ctx.group), None
 
 
 def _normalize_scores_and_mask(
@@ -190,9 +210,15 @@ def sequence_load_balancing_loss(
         0, sequence_ids, probabilities * valid.unsqueeze(-1),
     )
     for group in sequence_partition_groups:
-        dist.all_reduce(counts, group=group)
-        if not return_local_partial:
-            probability_sum = differentiable_all_reduce(probability_sum, "sum", group)
+        if _TORCH_210 and get_proxy_mode() is not None:
+            # PyTorch 2.10 lacks a FakeTensor kernel for in-place c10d.allreduce_.
+            counts = differentiable_all_reduce(counts, "sum", group)
+            if not return_local_partial:
+                probability_sum = _SequenceSum.apply(probability_sum, group)
+        else:
+            dist.all_reduce(counts, group=group)
+            if not return_local_partial:
+                probability_sum = differentiable_all_reduce(probability_sum, "sum", group)
     # Packed graph inputs pad the row capacity. Count represented rows before
     # masking so fully masked samples still contribute to Megatron's batch size.
     batch_size = num_sequences

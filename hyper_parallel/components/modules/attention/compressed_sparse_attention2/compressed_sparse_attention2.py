@@ -33,7 +33,7 @@ from hyper_parallel.components.quantization.tensor.csa2_cache_tensor import CSA2
 from hyper_parallel.core.activation_memory.recompute_state import is_recomputing
 from .compressor import CSA2Compressor
 from .document_layout import SharedCompressedPackedSequence
-from .indexer import CSA2Indexer, batched_matmul, needs_torch_210_workaround
+from .indexer import CSA2Indexer, batched_matmul, needs_symbolic_matmul_workaround
 from .indexer_kl_loss import shared_compressed_indexer_kl_loss
 
 
@@ -273,7 +273,7 @@ def reference_sparse_attention(
     # Ascend's native matmul supports the symbolic key length and accumulates
     # the shared bank gradient before rounding. The fallback keeps older ATen
     # tracing paths from specializing the key length during broadcast.
-    if needs_torch_210_workaround(key_length) and query.device.type != "npu":
+    if needs_symbolic_matmul_workaround(key_length) and query.device.type != "npu":
         matmul = batched_matmul
     logits = matmul(query, key_value.transpose(-1, -2)) * scale
     logits = logits.masked_fill(~allowed.unsqueeze(1), float("-inf"))
